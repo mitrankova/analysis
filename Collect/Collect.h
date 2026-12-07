@@ -93,26 +93,63 @@ class Collect : public SubsysReco
 	void setSegmentFromInputManager(const std::string &name){
 						fSegmentInputManager = name;
 					}
-	// Track map read by Collect (default "SvtxTrackMap"). Set to the TPC-only
-	// track map (e.g. "SvtxTrackMapTpcOnly") for TPC-only tracking; KFP must
-	// then read the same map (setTrackMapNodeName), so v0 daughter ids index
-	// into the same tracks.
-	void setTrackMapName(const std::string &name){
-						fTrackMapName = name;
-						std::cout<<"Collect::setTrackMapName -- "<<fTrackMapName<<std::endl;
+	// Track-tree floor and content (defaults: pT > 0.1, MVTX >= 2, no track state).
+	// setMinTrackPt / setMinMvtxHits lower the floor so the track tree contains every track
+	// KFParticle can use (e.g. 0.0 and 1 for the strange-baryon production).
+	// setStoreTrackState(true) adds x, y, z (track reference point = PCA, global cm) and
+	// px, py, pz at that point, so a helix can be propagated offline (event mixing of
+	// displaced decays: Xi, Omega).
+	void setMinTrackPt(double value){
+						fUserPTLL	= value;
+						std::cout<<"Collect::setMinTrackPt -- "<<fUserPTLL<<std::endl;
 					}
-	// Vertex map read by Collect (default "SvtxVertexMap"). Set to the
-	// TPC-only vertex map for TPC-only tracking, where the tracks' vertex ids
-	// point into that map; KFP must read the same map (setVertexMapNodeName).
-	void setVertexMapName(const std::string &name){
-						fVertexMapName = name;
-						std::cout<<"Collect::setVertexMapName -- "<<fVertexMapName<<std::endl;
+	void setMinMvtxHits(int value){
+						fUserNmvtMin	= value;
+						std::cout<<"Collect::setMinMvtxHits -- "<<fUserNmvtMin<<std::endl;
 					}
-	// Override the silicon floors of the track-row selection (defaults set in
-	// Init: Nmvtx>=2, Nintt>=1). A negative value keeps the default.
-	void setSiliconFloors(int nmvtx, int nintt){
-						fNmvtxMinOverride = nmvtx;
-						fNinttMinOverride = nintt;
+	void setMinInttHits(int value){
+						fUserNintMin	= value;
+						std::cout<<"Collect::setMinInttHits -- "<<fUserNintMin<<std::endl;
+					}
+	// TPC-only tracks (PHActsTrkFitter::forceTpcOnlyFit). Default false = unchanged behaviour.
+	// true: no MVTX / INTT requirement in the track tree (overrides setMinMvtxHits), and the
+	// silicon seed the track was matched to is ignored - the TPC-only fit used no silicon
+	// cluster - so nmvtx = nintt = 0, no MVTX/INTT bits in layermask, no siclukey.
+	void setTpcOnlyTracks(bool value){
+						fTpcOnlyTracks	= value;
+						if ( fTpcOnlyTracks){ std::cout<<"Collect::TpcOnlyTracks is TRUE "<<std::endl; } else
+						if (!fTpcOnlyTracks){ std::cout<<"Collect::TpcOnlyTracks is FALSE"<<std::endl; }
+					}
+	void setStoreTrackState(bool value){
+						fStoreTrackState	= value;
+						if ( fStoreTrackState){ std::cout<<"Collect::StoreTrackState is TRUE "<<std::endl; } else
+						if (!fStoreTrackState){ std::cout<<"Collect::StoreTrackState is FALSE"<<std::endl; }
+					}
+	// Event-level centrality / minimum-bias / MBD / ZDC branches (Au+Au, O+O). Default false:
+	// no new branches, output unchanged. true books (one value per row, i.e. per event at crossing 0):
+	//   cent    centrality bin (CentralityInfo mbd_NS, 1 = most central); -999 = no bin (not minimum
+	//           bias, or below the last division), -9999 = no CentralityInfo node, -1 = row not at crossing 0
+	//   centile centile (bin / 100), NaN if none
+	//   mbdq    scaled MBD N+S charge sum CentralityReco compared with the divisions, NaN if none
+	//   isMB    1 = MinimumBiasInfo isAuAuMinimumBias, 0 = not, -1 = no MinimumBiasInfo node
+	//   bunch   MinimumBiasInfo::BUNCH: 0 main, 1 satellite -5 ns (M5), 2 satellite +5 ns (P5),
+	//           -1 outside all three windows (NONE); -9 = no MinimumBiasInfo node or row not at crossing 0
+	//   zdcS, zdcN  Zdcinfo energies [GeV] (south arm 0, north arm 1), NaN if no Zdcinfo node
+	//   mbdz    MBD z vertex [cm] (MbdOut), NaN if no MbdOut node
+	// Needs the modules that make these nodes (MbdReco, ZdcReco, MinimumBiasClassifier, CentralityReco)
+	// registered BEFORE Collect; a missing node only gives the sentinels above.
+	void setAddEventInfo(bool value){
+						fAddEventInfo	= value;
+						if ( fAddEventInfo){ std::cout<<"Collect::AddEventInfo is TRUE "<<std::endl; } else
+						if (!fAddEventInfo){ std::cout<<"Collect::AddEventInfo is FALSE"<<std::endl; }
+					}
+	// DIAGTEMP-20260920 merged-track exploration (per-cluster global positions and an O(N^2 x layers)
+	// pair scan per vertex; hDiag* histograms in the output). Default true = unchanged. false skips it
+	// entirely: much faster for Au+Au central vertices; the hDiag* histograms are then not written.
+	void setDiagMergedTracks(bool value){
+						fDiagMergedTracks	= value;
+						if ( fDiagMergedTracks){ std::cout<<"Collect::DiagMergedTracks is TRUE "<<std::endl; } else
+						if (!fDiagMergedTracks){ std::cout<<"Collect::DiagMergedTracks is FALSE"<<std::endl; }
 					}
 	void setKillSplitTracks(bool value){
 						fKillSplitTracks	= value;
@@ -152,12 +189,19 @@ class Collect : public SubsysReco
 	void DoEdgesPhi( TProfile* h, std::vector<double>& edges );
 	int GetIETA( int layer, double e );
 	int GetIPHI( int layer, double f );
+	void AllocTrackArrays( int n );	// (re)allocate every per-track array with n entries
+	void FreeTrackArrays();
+	void GrowTrackArrays( int n );	// if n > fCapTracks: reallocate + re-point the outTree branches
 	//
  private:
  	//
 	static const bool CALODETAIL = false;	// enables extra plots, BIG
 	//
-   	static const int MAXNTRACKS		= 500;
+   	// Per-track arrays have NO fixed limit: they are allocated with INITNTRACKS entries and grown
+   	// (GrowTrackArrays) before every vertex to at least the number of tracks in SvtxTrackMap + 2,
+   	// so every track of a vertex always fits (Au+Au central vertices: > 1000 tracks).
+   	static const int INITNTRACKS	= 500;
+   	int		fCapTracks = 0;		// current capacity of the per-track arrays
   	static const int MAXNV0S		=  50;
 	static const int MAXEVTDETAIL	=  20;
 	double THRESH_em;
@@ -222,6 +266,13 @@ class Collect : public SubsysReco
 	bool	fHasCaloGeo;
 	bool	fKillSplitTracks;		// see FlagSplitTracks() / README_SplitTracks.md; default off until validated on real data
 	double	PTLL;		// track pT lower limit (usually 0.1)
+	double	fUserPTLL;		// < 0: default PTLL (see setMinTrackPt)
+	int		fUserNmvtMin;	// < 0: default nmvtmin (see setMinMvtxHits)
+	int		fUserNintMin;	// < 0: default nmvtmin (see setMinMvtxHits)
+	bool	fTpcOnlyTracks;	// TPC-only tracks: no silicon requirement, matched silicon seed ignored (see setTpcOnlyTracks)
+	bool	fStoreTrackState;	// write x,y,z,px,py,pz per track (see setStoreTrackState)
+	bool	fAddEventInfo;		// centrality / minimum-bias / MBD / ZDC branches (see setAddEventInfo)
+	bool	fDiagMergedTracks;	// DIAGTEMP-20260920 exploration on (default) / off (see setDiagMergedTracks)
 	//
 	int		kVerbosity;
 	bool	DEBUG;		// basic verbosity
@@ -232,10 +283,6 @@ class Collect : public SubsysReco
  	int		fRunNum;
  	int		fSegment;
  	std::string	fSegmentInputManager;	// see setSegmentFromInputManager()
-	std::string	fTrackMapName = "SvtxTrackMap";	// see setTrackMapName()
-	std::string	fVertexMapName = "SvtxVertexMap";	// see setVertexMapName()
-	int		fNmvtxMinOverride = -1;	// see setSiliconFloors()
-	int		fNinttMinOverride = -1;
  	int		fEvtSeq;
  	int		fEvtSeqFirst;
  	int		ievtSeen;
@@ -271,6 +318,15 @@ class Collect : public SubsysReco
 										// transported and still sit at the decay vertex where they were fit.
 	//
 	std::vector<bool> fTtriggerVector;
+	// event-level info (setAddEventInfo), see the setter for the sentinels
+	int		fTcent;
+	float	fTcentile;
+	float	fTmbdq;
+	Char_t	fTisMB;
+	Char_t	fTbunch;
+	float	fTzdcS;
+	float	fTzdcN;
+	float	fTmbdz;
 	ULong64_t	fTbco;					// GL1 BCO of this trigger frame (absolute beam clock) - lets outread_stream tell whether two
 										// rows' trigger frames could overlap in time; ~0ULL if no GL1RAWHIT (README_SplitTracks.md sec.12a.6)
  	double  fTTotE_em;
@@ -289,39 +345,45 @@ class Collect : public SubsysReco
  	int		fTcrossing;
  	//
  	int 	fNTracks;
-	Char_t	fTpid[MAXNTRACKS];		// tag for v0 daughters!  0=unknown, 1=pi, 2=K, 3=p - README_SplitTracks.md sec.12c: was Int_t, now Char_t (signed, small range)
-	Short_t	fTindv0[MAXNTRACKS];	// index of v0 in tree v0 arrays, -1 if this track not a daughter of a found v0 - sec.12c: was Int_t, now Short_t
-	Char_t	fTprimary[MAXNTRACKS];	// =1 is matched to hottest vertex, =2 if matched to /a/ vertex, =0 otherwise, =-1 killed by FlagSplitTracks() - sec.12c: was Int_t, now Char_t (signed - -1 is real)
-	Float_t	fTquality[MAXNTRACKS];	// sec.12c: was Double_t, now Float_t (throughout this block)
-	Float_t	fTchisq[MAXNTRACKS];
-	Float_t	fTchg[MAXNTRACKS];
-	double	fTpx[MAXNTRACKS];
-	double	fTpy[MAXNTRACKS];
-	double	fTpz[MAXNTRACKS];
-	Float_t	fTptot[MAXNTRACKS];
-	Float_t	fTeta[MAXNTRACKS];
-	Float_t	fTphi[MAXNTRACKS];
-	Float_t	fTpt[MAXNTRACKS];
-	Float_t	fTseedeta[MAXNTRACKS];
-	Float_t	fTseedphi[MAXNTRACKS];
-	Float_t	fTseedpt[MAXNTRACKS];
-	UChar_t	fTnhitstpc[MAXNTRACKS];	// sec.12c: was Int_t, now UChar_t (always >=0, <=48)
-	UChar_t	fTnhitsmvt[MAXNTRACKS];
-	UChar_t	fTnhitsint[MAXNTRACKS];
-	Float_t	fTdcaxy[MAXNTRACKS];
-	Float_t	fTdcaz[MAXNTRACKS];
+	Char_t	*fTpid = nullptr;		// tag for v0 daughters!  0=unknown, 1=pi, 2=K, 3=p - README_SplitTracks.md sec.12c: was Int_t, now Char_t (signed, small range)
+	Short_t	*fTindv0 = nullptr;	// index of v0 in tree v0 arrays, -1 if this track not a daughter of a found v0 - sec.12c: was Int_t, now Short_t
+	Char_t	*fTprimary = nullptr;	// =1 is matched to hottest vertex, =2 if matched to /a/ vertex, =0 otherwise, =-1 killed by FlagSplitTracks() - sec.12c: was Int_t, now Char_t (signed - -1 is real)
+	Float_t	*fTquality = nullptr;	// sec.12c: was Double_t, now Float_t (throughout this block)
+	Float_t	*fTchisq = nullptr;
+	Float_t	*fTchg = nullptr;
+	double	*fTpx = nullptr;
+	double	*fTpy = nullptr;
+	double	*fTpz = nullptr;
+	Float_t	*fTptot = nullptr;
+	Float_t	*fTeta = nullptr;
+	Float_t	*fTphi = nullptr;
+	Float_t	*fTpt = nullptr;
+	Float_t	*fTseedeta = nullptr;
+	Float_t	*fTseedphi = nullptr;
+	Float_t	*fTseedpt = nullptr;
+	UChar_t	*fTnhitstpc = nullptr;	// sec.12c: was Int_t, now UChar_t (always >=0, <=48)
+	UChar_t	*fTnhitsmvt = nullptr;
+	UChar_t	*fTnhitsint = nullptr;
+	Float_t	*fTdcaxy = nullptr;
+	Float_t	*fTx = nullptr;	// track reference point (PCA), global [cm] - only with setStoreTrackState(true)
+	Float_t	*fTy = nullptr;
+	Float_t	*fTz = nullptr;
+	Float_t	*fTpxF = nullptr;	// momentum at that point [GeV/c] - only with setStoreTrackState(true)
+	Float_t	*fTpyF = nullptr;
+	Float_t	*fTpzF = nullptr;
+	Float_t	*fTdcaz = nullptr;
 	//
-	UChar_t	fTdedx70n[MAXNTRACKS];	// sec.12c: was Int_t, now UChar_t
-	Float_t	fTdedx70s[MAXNTRACKS];	// sec.12c: was Double_t, now Float_t
-	Float_t	fTdedxKFP[MAXNTRACKS];	// TrackAnalysisUtils::calc_dedx() - the exact function KFParticle_Tools::get_dEdx()
+	UChar_t	*fTdedx70n = nullptr;	// sec.12c: was Int_t, now UChar_t
+	Float_t	*fTdedx70s = nullptr;	// sec.12c: was Double_t, now Float_t
+	Float_t	*fTdedxKFP = nullptr;	// TrackAnalysisUtils::calc_dedx() - the exact function KFParticle_Tools::get_dEdx()
 									// calls internally for the usePID() dE/dx cut - written alongside our own
 									// dedx70s as a direct apples-to-apples cross-check (2026-09-18)
 	//
-	uint64_t	fTlayermask[MAXNTRACKS];	// one bit per absolute TrkrDefs layer (0-2 MVTX, 3-6 INTT, 7-54 TPC) with a cluster on this track -
+	uint64_t	*fTlayermask = nullptr;	// one bit per absolute TrkrDefs layer (0-2 MVTX, 3-6 INTT, 7-54 TPC) with a cluster on this track -
 										// persisted (branch "layermask") so outread_stream can compute STAR-style SL itself for ANY pair
 										// (sibling or mixed - see README_SplitTracks.md sec. 8); Collect's own internal use (FlagSplitTracks(),
 										// for fKillSplitTracks) masks this to the TPC bits only before running the SL arithmetic.
-	TrkrDefs::cluskey fTsiclukey[MAXNTRACKS][7];	// raw silicon cluster key per absolute Si layer (slot index == layermask's bit 0-6,
+	TrkrDefs::cluskey (*fTsiclukey)[7] = nullptr;	// raw silicon cluster key per absolute Si layer (slot index == layermask's bit 0-6,
 										// 0-2 MVTX / 3-6 INTT); sentinel ~0ULL for "no cluster on this layer" (0 itself is NOT safe -
 										// see README_SplitTracks.md sec. 12.3). Additive next to layermask: lets outread_stream check
 										// literal shared-cluster identity between two tracks, not just coverage-pattern agreement
@@ -334,45 +396,45 @@ class Collect : public SubsysReco
 	// possible within one TPC sector (sectors are separated by dead-space frames -
 	// section 12b design discussion, 2026-09-20), so two tracks' local positions
 	// are only meaningfully comparable when their tpcsector values match.
-	UChar_t	fTtpcsector[MAXNTRACKS][48];	// TpcDefs sector*2+side, 0-23; 255 = no cluster on this layer (sentinel)
-	Char_t	fTtpcarclen[MAXNTRACKS][48];	// local arc-length within that sector, signed, 2.0 mm/count (fixed scale,
+	UChar_t	(*fTtpcsector)[48] = nullptr;	// TpcDefs sector*2+side, 0-23; 255 = no cluster on this layer (sentinel)
+	Char_t	(*fTtpcarclen)[48] = nullptr;	// local arc-length within that sector, signed, 2.0 mm/count (fixed scale,
 										// sized for the outermost-layer sector half-width with margin - same scale
 										// for every layer, no per-layer geometry lookup needed downstream)
-	Short_t	fTtpcz[MAXNTRACKS][48];		// global z, signed, 0.1 mm/count (huge margin vs the ~110cm TPC half-length)
+	Short_t	(*fTtpcz)[48] = nullptr;		// global z, signed, 0.1 mm/count (huge margin vs the ~110cm TPC half-length)
  	//
-	double	  fTstateEM_eta[MAXNTRACKS];	
-	double	  fTstateEM_phi[MAXNTRACKS];	
-	double	    fTstateEM_x[MAXNTRACKS];	
-	double	    fTstateEM_y[MAXNTRACKS];	
-	double	    fTstateEM_z[MAXNTRACKS];	
-	double	fTegridEM[MAXNTRACKS][7][7];
-	double	fTegridEMsum7x7[MAXNTRACKS];
-	double	fTeopEM[MAXNTRACKS];	// EMCal 7x7-sum / track momentum ("E/p")
-	double	  fTstateIH_eta[MAXNTRACKS];
-	double	  fTstateIH_phi[MAXNTRACKS];	
-	double	    fTstateIH_x[MAXNTRACKS];	
-	double	    fTstateIH_y[MAXNTRACKS];	
-	double	    fTstateIH_z[MAXNTRACKS];	
-	double	fTegridIH[MAXNTRACKS][7][7];
-	double	fTegridIHsum7x7[MAXNTRACKS];
-	double	fTeopIH[MAXNTRACKS];	// IHCal 7x7-sum / track momentum ("E/p") - internal ingredient for eopHC/eopCA, not itself a branch
-	double	  fTstateOH_eta[MAXNTRACKS];
-	double	  fTstateOH_phi[MAXNTRACKS];	
-	double	    fTstateOH_x[MAXNTRACKS];	
-	double	    fTstateOH_y[MAXNTRACKS];	
-	double	    fTstateOH_z[MAXNTRACKS];	
-	double	fTegridOH[MAXNTRACKS][7][7];
-	double	fTegridOHsum7x7[MAXNTRACKS];
-	double	fTeopOH[MAXNTRACKS];	// OHCal 7x7-sum / track momentum ("E/p") - internal ingredient for eopHC/eopCA, not itself a branch
-	double	fTeopHC[MAXNTRACKS];	// (IHCal+OHCal) 7x7-sum / track momentum - "E/p" for hadronic calorimetry combined
-	double	fTeopCA[MAXNTRACKS];	// (EMCal+IHCal+OHCal) 7x7-sum / track momentum - "E/p" for all 3 calorimeters combined
+	double	  *fTstateEM_eta = nullptr;	
+	double	  *fTstateEM_phi = nullptr;	
+	double	    *fTstateEM_x = nullptr;	
+	double	    *fTstateEM_y = nullptr;	
+	double	    *fTstateEM_z = nullptr;	
+	double	(*fTegridEM)[7][7] = nullptr;
+	double	*fTegridEMsum7x7 = nullptr;
+	double	*fTeopEM = nullptr;	// EMCal 7x7-sum / track momentum ("E/p")
+	double	  *fTstateIH_eta = nullptr;
+	double	  *fTstateIH_phi = nullptr;	
+	double	    *fTstateIH_x = nullptr;	
+	double	    *fTstateIH_y = nullptr;	
+	double	    *fTstateIH_z = nullptr;	
+	double	(*fTegridIH)[7][7] = nullptr;
+	double	*fTegridIHsum7x7 = nullptr;
+	double	*fTeopIH = nullptr;	// IHCal 7x7-sum / track momentum ("E/p") - internal ingredient for eopHC/eopCA, not itself a branch
+	double	  *fTstateOH_eta = nullptr;
+	double	  *fTstateOH_phi = nullptr;	
+	double	    *fTstateOH_x = nullptr;	
+	double	    *fTstateOH_y = nullptr;	
+	double	    *fTstateOH_z = nullptr;	
+	double	(*fTegridOH)[7][7] = nullptr;
+	double	*fTegridOHsum7x7 = nullptr;
+	double	*fTeopOH = nullptr;	// OHCal 7x7-sum / track momentum ("E/p") - internal ingredient for eopHC/eopCA, not itself a branch
+	double	*fTeopHC = nullptr;	// (IHCal+OHCal) 7x7-sum / track momentum - "E/p" for hadronic calorimetry combined
+	double	*fTeopCA = nullptr;	// (EMCal+IHCal+OHCal) 7x7-sum / track momentum - "E/p" for all 3 calorimeters combined
 	//
-	double	    fTstateTI_x[MAXNTRACKS];	
-	double	    fTstateTI_y[MAXNTRACKS];	
-	double	    fTstateTI_z[MAXNTRACKS];	
-	double	    fTstateTO_x[MAXNTRACKS];	
-	double	    fTstateTO_y[MAXNTRACKS];	
-	double	    fTstateTO_z[MAXNTRACKS];	
+	double	    *fTstateTI_x = nullptr;	
+	double	    *fTstateTI_y = nullptr;	
+	double	    *fTstateTI_z = nullptr;	
+	double	    *fTstateTO_x = nullptr;	
+	double	    *fTstateTO_y = nullptr;	
+	double	    *fTstateTO_z = nullptr;	
  	//
 	int		nv0tf;
 	bool	fTv0TFuseit[MAXNV0S];		// internal only

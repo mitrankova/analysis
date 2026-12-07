@@ -4,6 +4,8 @@
 #include "Collect.h"
 
 //---- for tracking...
+#include <algorithm>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <fun4all/Fun4AllReturnCodes.h>
@@ -73,6 +75,13 @@
 #include <ffarawobjects/Gl1RawHit.h>
 
 #include <epd/EpdGeom.h>
+
+// event-level centrality / minimum-bias / MBD / ZDC (setAddEventInfo); link with
+// -lcentrality_io -lcalotrigger_io -lzdcinfo_io -lmbd_io
+#include <centrality/CentralityInfo.h>
+#include <calotrigger/MinimumBiasInfo.h>
+#include <zdcinfo/Zdcinfo.h>
+#include <mbd/MbdOut.h>
 #include "eventplaneinfo/Eventplaneinfo.h"
 #include "eventplaneinfo/EventplaneinfoMap.h"
 #include "eventplaneinfo/EventplaneinfoMapv1.h"
@@ -186,10 +195,27 @@ Collect::Collect(const std::string &name):SubsysReco(name){
 	DEBUG			= false;
 	DEBUG2			= false;
 	foutfileName	= TString("new.root");
-	for (int i=0;i<MAXNTRACKS;i++){
+	outTree		= nullptr;
+	AllocTrackArrays(INITNTRACKS);	// grows as needed (GrowTrackArrays), no maximum
+	for (int i=0;i<fCapTracks;i++){
 		fTprimary[i]		= 0;
 	}
 	fKillSplitTracks	= false;	// off until validated on real data - see README_SplitTracks.md
+	fUserPTLL		= -1.;		// default floor (setMinTrackPt)
+	fUserNmvtMin	= -1;		// default floor (setMinMvtxHits)
+	fUserNintMin	= -1;		// default floor (setMinMvtxHits)
+	fTpcOnlyTracks	= false;	// silicon requirement + silicon hits from the matched silicon seed (setTpcOnlyTracks)
+	fStoreTrackState	= false;	// no x,y,z,px,py,pz branches unless asked (setStoreTrackState)
+	fAddEventInfo		= false;	// no centrality / MB / MBD / ZDC branches unless asked (setAddEventInfo)
+	fDiagMergedTracks	= true;		// DIAGTEMP-20260920 exploration as before unless switched off (setDiagMergedTracks)
+	fTcent		= -9999;
+	fTcentile	= std::numeric_limits<float>::quiet_NaN();
+	fTmbdq		= std::numeric_limits<float>::quiet_NaN();
+	fTisMB		= -1;
+	fTbunch		= -9;
+	fTzdcS		= std::numeric_limits<float>::quiet_NaN();
+	fTzdcN		= std::numeric_limits<float>::quiet_NaN();
+	fTmbdz		= std::numeric_limits<float>::quiet_NaN();
 	ievtSeen		= -1;			// incremented at TOP of process_event!
 	fTtriggerVector.clear();		//
 	fTbco		= ~0ULL;
@@ -215,7 +241,224 @@ Collect::Collect(const std::string &name):SubsysReco(name){
 //____________________________________________________________________________..
 Collect::~Collect(){
 	//std::cout << "Collect::~Collect() Calling dtor" << std::endl;
+	FreeTrackArrays();
 }
+//____________________________________________________________________________..
+// Per-track arrays: no fixed maximum. AllocTrackArrays(n) gives every array n entries
+// (value-initialised: 0, existing entries copied); GrowTrackArrays(n) reallocates when n > fCapTracks and points the
+// outTree branches to the new buffers. Called before every vertex with the size of
+// SvtxTrackMap + 2, so all tracks of the vertex fit.
+void Collect::AllocTrackArrays( int n ){
+	// new buffers of n entries (zero-initialised); the first min(old, n) entries are copied over
+	const int ncopy	= std::min(fCapTracks, n);
+	{ auto *p = new Char_t[n](); if (fTpid && ncopy>0) std::memcpy(p, fTpid, sizeof(*fTpid)*ncopy); delete[] fTpid; fTpid = p; }
+	{ auto *p = new Short_t[n](); if (fTindv0 && ncopy>0) std::memcpy(p, fTindv0, sizeof(*fTindv0)*ncopy); delete[] fTindv0; fTindv0 = p; }
+	{ auto *p = new Char_t[n](); if (fTprimary && ncopy>0) std::memcpy(p, fTprimary, sizeof(*fTprimary)*ncopy); delete[] fTprimary; fTprimary = p; }
+	{ auto *p = new Float_t[n](); if (fTquality && ncopy>0) std::memcpy(p, fTquality, sizeof(*fTquality)*ncopy); delete[] fTquality; fTquality = p; }
+	{ auto *p = new Float_t[n](); if (fTchisq && ncopy>0) std::memcpy(p, fTchisq, sizeof(*fTchisq)*ncopy); delete[] fTchisq; fTchisq = p; }
+	{ auto *p = new Float_t[n](); if (fTchg && ncopy>0) std::memcpy(p, fTchg, sizeof(*fTchg)*ncopy); delete[] fTchg; fTchg = p; }
+	{ auto *p = new double[n](); if (fTpx && ncopy>0) std::memcpy(p, fTpx, sizeof(*fTpx)*ncopy); delete[] fTpx; fTpx = p; }
+	{ auto *p = new double[n](); if (fTpy && ncopy>0) std::memcpy(p, fTpy, sizeof(*fTpy)*ncopy); delete[] fTpy; fTpy = p; }
+	{ auto *p = new double[n](); if (fTpz && ncopy>0) std::memcpy(p, fTpz, sizeof(*fTpz)*ncopy); delete[] fTpz; fTpz = p; }
+	{ auto *p = new Float_t[n](); if (fTptot && ncopy>0) std::memcpy(p, fTptot, sizeof(*fTptot)*ncopy); delete[] fTptot; fTptot = p; }
+	{ auto *p = new Float_t[n](); if (fTeta && ncopy>0) std::memcpy(p, fTeta, sizeof(*fTeta)*ncopy); delete[] fTeta; fTeta = p; }
+	{ auto *p = new Float_t[n](); if (fTphi && ncopy>0) std::memcpy(p, fTphi, sizeof(*fTphi)*ncopy); delete[] fTphi; fTphi = p; }
+	{ auto *p = new Float_t[n](); if (fTpt && ncopy>0) std::memcpy(p, fTpt, sizeof(*fTpt)*ncopy); delete[] fTpt; fTpt = p; }
+	{ auto *p = new Float_t[n](); if (fTseedeta && ncopy>0) std::memcpy(p, fTseedeta, sizeof(*fTseedeta)*ncopy); delete[] fTseedeta; fTseedeta = p; }
+	{ auto *p = new Float_t[n](); if (fTseedphi && ncopy>0) std::memcpy(p, fTseedphi, sizeof(*fTseedphi)*ncopy); delete[] fTseedphi; fTseedphi = p; }
+	{ auto *p = new Float_t[n](); if (fTseedpt && ncopy>0) std::memcpy(p, fTseedpt, sizeof(*fTseedpt)*ncopy); delete[] fTseedpt; fTseedpt = p; }
+	{ auto *p = new UChar_t[n](); if (fTnhitstpc && ncopy>0) std::memcpy(p, fTnhitstpc, sizeof(*fTnhitstpc)*ncopy); delete[] fTnhitstpc; fTnhitstpc = p; }
+	{ auto *p = new UChar_t[n](); if (fTnhitsmvt && ncopy>0) std::memcpy(p, fTnhitsmvt, sizeof(*fTnhitsmvt)*ncopy); delete[] fTnhitsmvt; fTnhitsmvt = p; }
+	{ auto *p = new UChar_t[n](); if (fTnhitsint && ncopy>0) std::memcpy(p, fTnhitsint, sizeof(*fTnhitsint)*ncopy); delete[] fTnhitsint; fTnhitsint = p; }
+	{ auto *p = new Float_t[n](); if (fTdcaxy && ncopy>0) std::memcpy(p, fTdcaxy, sizeof(*fTdcaxy)*ncopy); delete[] fTdcaxy; fTdcaxy = p; }
+	{ auto *p = new Float_t[n](); if (fTx && ncopy>0) std::memcpy(p, fTx, sizeof(*fTx)*ncopy); delete[] fTx; fTx = p; }
+	{ auto *p = new Float_t[n](); if (fTy && ncopy>0) std::memcpy(p, fTy, sizeof(*fTy)*ncopy); delete[] fTy; fTy = p; }
+	{ auto *p = new Float_t[n](); if (fTz && ncopy>0) std::memcpy(p, fTz, sizeof(*fTz)*ncopy); delete[] fTz; fTz = p; }
+	{ auto *p = new Float_t[n](); if (fTpxF && ncopy>0) std::memcpy(p, fTpxF, sizeof(*fTpxF)*ncopy); delete[] fTpxF; fTpxF = p; }
+	{ auto *p = new Float_t[n](); if (fTpyF && ncopy>0) std::memcpy(p, fTpyF, sizeof(*fTpyF)*ncopy); delete[] fTpyF; fTpyF = p; }
+	{ auto *p = new Float_t[n](); if (fTpzF && ncopy>0) std::memcpy(p, fTpzF, sizeof(*fTpzF)*ncopy); delete[] fTpzF; fTpzF = p; }
+	{ auto *p = new Float_t[n](); if (fTdcaz && ncopy>0) std::memcpy(p, fTdcaz, sizeof(*fTdcaz)*ncopy); delete[] fTdcaz; fTdcaz = p; }
+	{ auto *p = new UChar_t[n](); if (fTdedx70n && ncopy>0) std::memcpy(p, fTdedx70n, sizeof(*fTdedx70n)*ncopy); delete[] fTdedx70n; fTdedx70n = p; }
+	{ auto *p = new Float_t[n](); if (fTdedx70s && ncopy>0) std::memcpy(p, fTdedx70s, sizeof(*fTdedx70s)*ncopy); delete[] fTdedx70s; fTdedx70s = p; }
+	{ auto *p = new Float_t[n](); if (fTdedxKFP && ncopy>0) std::memcpy(p, fTdedxKFP, sizeof(*fTdedxKFP)*ncopy); delete[] fTdedxKFP; fTdedxKFP = p; }
+	{ auto *p = new uint64_t[n](); if (fTlayermask && ncopy>0) std::memcpy(p, fTlayermask, sizeof(*fTlayermask)*ncopy); delete[] fTlayermask; fTlayermask = p; }
+	{ auto *p = new TrkrDefs::cluskey[n][7](); if (fTsiclukey && ncopy>0) std::memcpy(p, fTsiclukey, sizeof(*fTsiclukey)*ncopy); delete[] fTsiclukey; fTsiclukey = p; }
+	{ auto *p = new UChar_t[n][48](); if (fTtpcsector && ncopy>0) std::memcpy(p, fTtpcsector, sizeof(*fTtpcsector)*ncopy); delete[] fTtpcsector; fTtpcsector = p; }
+	{ auto *p = new Char_t[n][48](); if (fTtpcarclen && ncopy>0) std::memcpy(p, fTtpcarclen, sizeof(*fTtpcarclen)*ncopy); delete[] fTtpcarclen; fTtpcarclen = p; }
+	{ auto *p = new Short_t[n][48](); if (fTtpcz && ncopy>0) std::memcpy(p, fTtpcz, sizeof(*fTtpcz)*ncopy); delete[] fTtpcz; fTtpcz = p; }
+	{ auto *p = new double[n](); if (fTstateEM_eta && ncopy>0) std::memcpy(p, fTstateEM_eta, sizeof(*fTstateEM_eta)*ncopy); delete[] fTstateEM_eta; fTstateEM_eta = p; }
+	{ auto *p = new double[n](); if (fTstateEM_phi && ncopy>0) std::memcpy(p, fTstateEM_phi, sizeof(*fTstateEM_phi)*ncopy); delete[] fTstateEM_phi; fTstateEM_phi = p; }
+	{ auto *p = new double[n](); if (fTstateEM_x && ncopy>0) std::memcpy(p, fTstateEM_x, sizeof(*fTstateEM_x)*ncopy); delete[] fTstateEM_x; fTstateEM_x = p; }
+	{ auto *p = new double[n](); if (fTstateEM_y && ncopy>0) std::memcpy(p, fTstateEM_y, sizeof(*fTstateEM_y)*ncopy); delete[] fTstateEM_y; fTstateEM_y = p; }
+	{ auto *p = new double[n](); if (fTstateEM_z && ncopy>0) std::memcpy(p, fTstateEM_z, sizeof(*fTstateEM_z)*ncopy); delete[] fTstateEM_z; fTstateEM_z = p; }
+	{ auto *p = new double[n][7][7](); if (fTegridEM && ncopy>0) std::memcpy(p, fTegridEM, sizeof(*fTegridEM)*ncopy); delete[] fTegridEM; fTegridEM = p; }
+	{ auto *p = new double[n](); if (fTegridEMsum7x7 && ncopy>0) std::memcpy(p, fTegridEMsum7x7, sizeof(*fTegridEMsum7x7)*ncopy); delete[] fTegridEMsum7x7; fTegridEMsum7x7 = p; }
+	{ auto *p = new double[n](); if (fTeopEM && ncopy>0) std::memcpy(p, fTeopEM, sizeof(*fTeopEM)*ncopy); delete[] fTeopEM; fTeopEM = p; }
+	{ auto *p = new double[n](); if (fTstateIH_eta && ncopy>0) std::memcpy(p, fTstateIH_eta, sizeof(*fTstateIH_eta)*ncopy); delete[] fTstateIH_eta; fTstateIH_eta = p; }
+	{ auto *p = new double[n](); if (fTstateIH_phi && ncopy>0) std::memcpy(p, fTstateIH_phi, sizeof(*fTstateIH_phi)*ncopy); delete[] fTstateIH_phi; fTstateIH_phi = p; }
+	{ auto *p = new double[n](); if (fTstateIH_x && ncopy>0) std::memcpy(p, fTstateIH_x, sizeof(*fTstateIH_x)*ncopy); delete[] fTstateIH_x; fTstateIH_x = p; }
+	{ auto *p = new double[n](); if (fTstateIH_y && ncopy>0) std::memcpy(p, fTstateIH_y, sizeof(*fTstateIH_y)*ncopy); delete[] fTstateIH_y; fTstateIH_y = p; }
+	{ auto *p = new double[n](); if (fTstateIH_z && ncopy>0) std::memcpy(p, fTstateIH_z, sizeof(*fTstateIH_z)*ncopy); delete[] fTstateIH_z; fTstateIH_z = p; }
+	{ auto *p = new double[n][7][7](); if (fTegridIH && ncopy>0) std::memcpy(p, fTegridIH, sizeof(*fTegridIH)*ncopy); delete[] fTegridIH; fTegridIH = p; }
+	{ auto *p = new double[n](); if (fTegridIHsum7x7 && ncopy>0) std::memcpy(p, fTegridIHsum7x7, sizeof(*fTegridIHsum7x7)*ncopy); delete[] fTegridIHsum7x7; fTegridIHsum7x7 = p; }
+	{ auto *p = new double[n](); if (fTeopIH && ncopy>0) std::memcpy(p, fTeopIH, sizeof(*fTeopIH)*ncopy); delete[] fTeopIH; fTeopIH = p; }
+	{ auto *p = new double[n](); if (fTstateOH_eta && ncopy>0) std::memcpy(p, fTstateOH_eta, sizeof(*fTstateOH_eta)*ncopy); delete[] fTstateOH_eta; fTstateOH_eta = p; }
+	{ auto *p = new double[n](); if (fTstateOH_phi && ncopy>0) std::memcpy(p, fTstateOH_phi, sizeof(*fTstateOH_phi)*ncopy); delete[] fTstateOH_phi; fTstateOH_phi = p; }
+	{ auto *p = new double[n](); if (fTstateOH_x && ncopy>0) std::memcpy(p, fTstateOH_x, sizeof(*fTstateOH_x)*ncopy); delete[] fTstateOH_x; fTstateOH_x = p; }
+	{ auto *p = new double[n](); if (fTstateOH_y && ncopy>0) std::memcpy(p, fTstateOH_y, sizeof(*fTstateOH_y)*ncopy); delete[] fTstateOH_y; fTstateOH_y = p; }
+	{ auto *p = new double[n](); if (fTstateOH_z && ncopy>0) std::memcpy(p, fTstateOH_z, sizeof(*fTstateOH_z)*ncopy); delete[] fTstateOH_z; fTstateOH_z = p; }
+	{ auto *p = new double[n][7][7](); if (fTegridOH && ncopy>0) std::memcpy(p, fTegridOH, sizeof(*fTegridOH)*ncopy); delete[] fTegridOH; fTegridOH = p; }
+	{ auto *p = new double[n](); if (fTegridOHsum7x7 && ncopy>0) std::memcpy(p, fTegridOHsum7x7, sizeof(*fTegridOHsum7x7)*ncopy); delete[] fTegridOHsum7x7; fTegridOHsum7x7 = p; }
+	{ auto *p = new double[n](); if (fTeopOH && ncopy>0) std::memcpy(p, fTeopOH, sizeof(*fTeopOH)*ncopy); delete[] fTeopOH; fTeopOH = p; }
+	{ auto *p = new double[n](); if (fTeopHC && ncopy>0) std::memcpy(p, fTeopHC, sizeof(*fTeopHC)*ncopy); delete[] fTeopHC; fTeopHC = p; }
+	{ auto *p = new double[n](); if (fTeopCA && ncopy>0) std::memcpy(p, fTeopCA, sizeof(*fTeopCA)*ncopy); delete[] fTeopCA; fTeopCA = p; }
+	{ auto *p = new double[n](); if (fTstateTI_x && ncopy>0) std::memcpy(p, fTstateTI_x, sizeof(*fTstateTI_x)*ncopy); delete[] fTstateTI_x; fTstateTI_x = p; }
+	{ auto *p = new double[n](); if (fTstateTI_y && ncopy>0) std::memcpy(p, fTstateTI_y, sizeof(*fTstateTI_y)*ncopy); delete[] fTstateTI_y; fTstateTI_y = p; }
+	{ auto *p = new double[n](); if (fTstateTI_z && ncopy>0) std::memcpy(p, fTstateTI_z, sizeof(*fTstateTI_z)*ncopy); delete[] fTstateTI_z; fTstateTI_z = p; }
+	{ auto *p = new double[n](); if (fTstateTO_x && ncopy>0) std::memcpy(p, fTstateTO_x, sizeof(*fTstateTO_x)*ncopy); delete[] fTstateTO_x; fTstateTO_x = p; }
+	{ auto *p = new double[n](); if (fTstateTO_y && ncopy>0) std::memcpy(p, fTstateTO_y, sizeof(*fTstateTO_y)*ncopy); delete[] fTstateTO_y; fTstateTO_y = p; }
+	{ auto *p = new double[n](); if (fTstateTO_z && ncopy>0) std::memcpy(p, fTstateTO_z, sizeof(*fTstateTO_z)*ncopy); delete[] fTstateTO_z; fTstateTO_z = p; }
+	fCapTracks	= n;
+}
+
+void Collect::FreeTrackArrays(){
+	delete[] fTpid;	fTpid = nullptr;
+	delete[] fTindv0;	fTindv0 = nullptr;
+	delete[] fTprimary;	fTprimary = nullptr;
+	delete[] fTquality;	fTquality = nullptr;
+	delete[] fTchisq;	fTchisq = nullptr;
+	delete[] fTchg;	fTchg = nullptr;
+	delete[] fTpx;	fTpx = nullptr;
+	delete[] fTpy;	fTpy = nullptr;
+	delete[] fTpz;	fTpz = nullptr;
+	delete[] fTptot;	fTptot = nullptr;
+	delete[] fTeta;	fTeta = nullptr;
+	delete[] fTphi;	fTphi = nullptr;
+	delete[] fTpt;	fTpt = nullptr;
+	delete[] fTseedeta;	fTseedeta = nullptr;
+	delete[] fTseedphi;	fTseedphi = nullptr;
+	delete[] fTseedpt;	fTseedpt = nullptr;
+	delete[] fTnhitstpc;	fTnhitstpc = nullptr;
+	delete[] fTnhitsmvt;	fTnhitsmvt = nullptr;
+	delete[] fTnhitsint;	fTnhitsint = nullptr;
+	delete[] fTdcaxy;	fTdcaxy = nullptr;
+	delete[] fTx;	fTx = nullptr;
+	delete[] fTy;	fTy = nullptr;
+	delete[] fTz;	fTz = nullptr;
+	delete[] fTpxF;	fTpxF = nullptr;
+	delete[] fTpyF;	fTpyF = nullptr;
+	delete[] fTpzF;	fTpzF = nullptr;
+	delete[] fTdcaz;	fTdcaz = nullptr;
+	delete[] fTdedx70n;	fTdedx70n = nullptr;
+	delete[] fTdedx70s;	fTdedx70s = nullptr;
+	delete[] fTdedxKFP;	fTdedxKFP = nullptr;
+	delete[] fTlayermask;	fTlayermask = nullptr;
+	delete[] fTsiclukey;	fTsiclukey = nullptr;
+	delete[] fTtpcsector;	fTtpcsector = nullptr;
+	delete[] fTtpcarclen;	fTtpcarclen = nullptr;
+	delete[] fTtpcz;	fTtpcz = nullptr;
+	delete[] fTstateEM_eta;	fTstateEM_eta = nullptr;
+	delete[] fTstateEM_phi;	fTstateEM_phi = nullptr;
+	delete[] fTstateEM_x;	fTstateEM_x = nullptr;
+	delete[] fTstateEM_y;	fTstateEM_y = nullptr;
+	delete[] fTstateEM_z;	fTstateEM_z = nullptr;
+	delete[] fTegridEM;	fTegridEM = nullptr;
+	delete[] fTegridEMsum7x7;	fTegridEMsum7x7 = nullptr;
+	delete[] fTeopEM;	fTeopEM = nullptr;
+	delete[] fTstateIH_eta;	fTstateIH_eta = nullptr;
+	delete[] fTstateIH_phi;	fTstateIH_phi = nullptr;
+	delete[] fTstateIH_x;	fTstateIH_x = nullptr;
+	delete[] fTstateIH_y;	fTstateIH_y = nullptr;
+	delete[] fTstateIH_z;	fTstateIH_z = nullptr;
+	delete[] fTegridIH;	fTegridIH = nullptr;
+	delete[] fTegridIHsum7x7;	fTegridIHsum7x7 = nullptr;
+	delete[] fTeopIH;	fTeopIH = nullptr;
+	delete[] fTstateOH_eta;	fTstateOH_eta = nullptr;
+	delete[] fTstateOH_phi;	fTstateOH_phi = nullptr;
+	delete[] fTstateOH_x;	fTstateOH_x = nullptr;
+	delete[] fTstateOH_y;	fTstateOH_y = nullptr;
+	delete[] fTstateOH_z;	fTstateOH_z = nullptr;
+	delete[] fTegridOH;	fTegridOH = nullptr;
+	delete[] fTegridOHsum7x7;	fTegridOHsum7x7 = nullptr;
+	delete[] fTeopOH;	fTeopOH = nullptr;
+	delete[] fTeopHC;	fTeopHC = nullptr;
+	delete[] fTeopCA;	fTeopCA = nullptr;
+	delete[] fTstateTI_x;	fTstateTI_x = nullptr;
+	delete[] fTstateTI_y;	fTstateTI_y = nullptr;
+	delete[] fTstateTI_z;	fTstateTI_z = nullptr;
+	delete[] fTstateTO_x;	fTstateTO_x = nullptr;
+	delete[] fTstateTO_y;	fTstateTO_y = nullptr;
+	delete[] fTstateTO_z;	fTstateTO_z = nullptr;
+	fCapTracks	= 0;
+}
+
+void Collect::GrowTrackArrays( int n ){
+	if (n<=fCapTracks) return;
+	const int newcap	= std::max(n, 2*fCapTracks);
+	AllocTrackArrays(newcap);	// keeps the tracks already filled
+	if (outTree){
+		const std::vector<std::pair<const char*,void*>> addr = {
+			{"pid", (void*)fTpid},
+			{"indv0", (void*)fTindv0},
+			{"primary", (void*)fTprimary},
+			{"quality", (void*)fTquality},
+			{"chisq", (void*)fTchisq},
+			{"chg", (void*)fTchg},
+			{"ptot", (void*)fTptot},
+			{"eta", (void*)fTeta},
+			{"phi", (void*)fTphi},
+			{"pt", (void*)fTpt},
+			{"seedeta", (void*)fTseedeta},
+			{"seedphi", (void*)fTseedphi},
+			{"seedpt", (void*)fTseedpt},
+			{"ntpc", (void*)fTnhitstpc},
+			{"nmvtx", (void*)fTnhitsmvt},
+			{"nintt", (void*)fTnhitsint},
+			{"dcaxy", (void*)fTdcaxy},
+			{"dcaz", (void*)fTdcaz},
+			{"x", (void*)fTx},
+			{"y", (void*)fTy},
+			{"z", (void*)fTz},
+			{"px", (void*)fTpxF},
+			{"py", (void*)fTpyF},
+			{"pz", (void*)fTpzF},
+			{"dedx70n", (void*)fTdedx70n},
+			{"dedx70s", (void*)fTdedx70s},
+			{"dedxKFP", (void*)fTdedxKFP},
+			{"layermask", (void*)fTlayermask},
+			{"siclukey", (void*)fTsiclukey},
+			{"tpcsector", (void*)fTtpcsector},
+			{"tpcarclen", (void*)fTtpcarclen},
+			{"tpcz", (void*)fTtpcz},
+			{"stateTI_x", (void*)fTstateTI_x},
+			{"stateTI_y", (void*)fTstateTI_y},
+			{"stateTI_z", (void*)fTstateTI_z},
+			{"stateTO_x", (void*)fTstateTO_x},
+			{"stateTO_y", (void*)fTstateTO_y},
+			{"stateTO_z", (void*)fTstateTO_z},
+			{"stateEM_x", (void*)fTstateEM_x},
+			{"stateEM_y", (void*)fTstateEM_y},
+			{"stateEM_z", (void*)fTstateEM_z},
+			{"stateIH_x", (void*)fTstateIH_x},
+			{"stateIH_y", (void*)fTstateIH_y},
+			{"stateIH_z", (void*)fTstateIH_z},
+			{"stateOH_x", (void*)fTstateOH_x},
+			{"stateOH_y", (void*)fTstateOH_y},
+			{"stateOH_z", (void*)fTstateOH_z},
+			{"egridEM", (void*)fTegridEM},
+			{"egridIH", (void*)fTegridIH},
+			{"egridOH", (void*)fTegridOH},
+			{"eopEM", (void*)fTeopEM},
+			{"eopHC", (void*)fTeopHC},
+			{"eopCA", (void*)fTeopCA}
+		};
+		for (const auto &a : addr){
+			if (outTree->GetBranch(a.first)) outTree->SetBranchAddress(a.first, a.second);
+		}
+	}
+	if (kVerbosity>0) std::cout<<"Collect::GrowTrackArrays -- per-track arrays now hold "<<fCapTracks<<" tracks"<<std::endl;
+}
+
 
 //____________________________________________________________________________..
 int Collect::Init(PHCompositeNode *topNode){
@@ -321,6 +564,16 @@ int Collect::Init(PHCompositeNode *topNode){
 //?	outTree->Branch("vtxzGlob",&fTvtxzGlob  ,"vtxzGlob/D");
 	if (ADD_BCO) outTree->Branch("bco"     ,&fTbco       ,"bco/l");	// GL1 BCO of this trigger frame; ~0ULL if no GL1RAWHIT (README_SplitTracks.md sec.12a.6)
 	outTree->Branch("crossing",&fTcrossing  ,"crossing/I");
+	if (fAddEventInfo){	// event-level centrality / minimum bias / MBD / ZDC - see setAddEventInfo()
+		outTree->Branch("cent"    ,&fTcent      ,"cent/I");
+		outTree->Branch("centile" ,&fTcentile   ,"centile/F");
+		outTree->Branch("mbdq"    ,&fTmbdq      ,"mbdq/F");
+		outTree->Branch("isMB"    ,&fTisMB      ,"isMB/B");
+		outTree->Branch("bunch"   ,&fTbunch     ,"bunch/B");
+		outTree->Branch("zdcS"    ,&fTzdcS      ,"zdcS/F");
+		outTree->Branch("zdcN"    ,&fTzdcN      ,"zdcN/F");
+		outTree->Branch("mbdz"    ,&fTmbdz      ,"mbdz/F");
+	}
 	if (fAddCaloSums){	// off in Fun4All_PolySeedingNoCalo_ana573.C (no calo DST read)
 		outTree->Branch("etotem"  ,&fTTotE_em   ,"etotem/D");
 		outTree->Branch("etotih"  ,&fTTotE_ih   ,"etotih/D");
@@ -353,6 +606,14 @@ int Collect::Init(PHCompositeNode *topNode){
 		outTree->Branch("nintt"   ,fTnhitsint   ,"nintt[ntr]/b");
 		outTree->Branch("dcaxy"   ,fTdcaxy      ,"dcaxy[ntr]/F");
 		outTree->Branch("dcaz"    ,fTdcaz       ,"dcaz[ntr]/F");
+		if (fStoreTrackState){	// track state at the reference point (PCA), for offline helix propagation
+			outTree->Branch("x"   ,fTx          ,"x[ntr]/F");
+			outTree->Branch("y"   ,fTy          ,"y[ntr]/F");
+			outTree->Branch("z"   ,fTz          ,"z[ntr]/F");
+			outTree->Branch("px"  ,fTpxF        ,"px[ntr]/F");
+			outTree->Branch("py"  ,fTpyF        ,"py[ntr]/F");
+			outTree->Branch("pz"  ,fTpzF        ,"pz[ntr]/F");
+		}
 		outTree->Branch("dedx70n" ,fTdedx70n    ,"dedx70n[ntr]/b");		//  70% of the hits! - sec.12c: was /I
 		outTree->Branch("dedx70s" ,fTdedx70s    ,"dedx70s[ntr]/F");		//  70% of the hits! - sec.12c: was /D
 		outTree->Branch("dedxKFP" ,fTdedxKFP    ,"dedxKFP[ntr]/F");		//  TrackAnalysisUtils::calc_dedx() - see Collect.h - sec.12c: was /D
@@ -419,20 +680,22 @@ int Collect::Init(PHCompositeNode *topNode){
 	//	to get to IHCal:	pT >~ 0.25
 	//	to get to OHCal:	pT >~ 0.36
 	//
-	PTLL	= 0.1;	// LL -- same track-quality floor regardless of fAddTowersToTrackTree, so track/v0 content doesn't depend on it (0.2 until 2026-09-26: dE/dx vs ptot of kept v0 daughters showed tracking fine below 0.2)
+	PTLL	= (fUserPTLL >= 0.) ? fUserPTLL : 0.1;	// LL (setMinTrackPt overrides) -- same track-quality floor regardless of fAddTowersToTrackTree, so track/v0 content doesn't depend on it (0.2 until 2026-09-26: dE/dx vs ptot of kept v0 daughters showed tracking fine below 0.2)
 	cout<<"Collect::Init -- pT lower limit: PTLL= "<<PTLL<<endl;
 	//
 	//
 	ntpcmin	= 20;	// LL
-	nmvtmin	=  2;	// LL
-	nintmin	=  1;	// LL
-	if (fNmvtxMinOverride>=0) nmvtmin = fNmvtxMinOverride;	// setSiliconFloors()
-	if (fNinttMinOverride>=0) nintmin = fNinttMinOverride;
-	cout<<"Collect::Init -- track map = "<<fTrackMapName<<endl;
-	cout<<"Collect::Init -- vertex map = "<<fVertexMapName<<endl;
+	nmvtmin	= (fUserNmvtMin >= 0) ? fUserNmvtMin : 2;	// LL (setMinMvtxHits overrides)
+	nintmin	= (fUserNintMin >= 0) ? fUserNintMin : 1;	// LL (setMinMvtxHits overrides)
+	//nintmin	=  1;	// LL
+	if (fTpcOnlyTracks){	// TPC-only tracks have no silicon hits (setTpcOnlyTracks)
+		nmvtmin	= 0;
+		nintmin	= 0;
+	}
 	cout<<"Collect::Init -- Ntpc  lower limit = "<<ntpcmin<<endl;
 	cout<<"Collect::Init -- Nmvtx lower limit = "<<nmvtmin<<endl;
 	cout<<"Collect::Init -- Nintt lower limit = "<<nintmin<<endl;
+	cout<<"Collect::Init -- TPC-only tracks (matched silicon seed ignored) = "<<(fTpcOnlyTracks ? "TRUE" : "FALSE")<<endl;
 	//
 	return Fun4AllReturnCodes::EVENT_OK;
 	//
@@ -649,11 +912,11 @@ int Collect::process_event(PHCompositeNode *topNode){
 
 	//---- get some collections...
 	//
- 	auto trackmap 		= findNode::getClass<SvtxTrackMap>(topNode, fTrackMapName);	// "SvtxTrackMap" unless setTrackMapName()
+ 	auto trackmap 		= findNode::getClass<SvtxTrackMap>(topNode, "SvtxTrackMap");
 	auto clustermap 	= findNode::getClass<TrkrClusterContainer>(topNode, "TRKR_CLUSTER");
 	if (!clustermap) clustermap = findNode::getClass<TrkrClusterContainer>(topNode, "TRKR_CLUSTER_SEED");	// ana573 seed/track DSTs - same fallback as KFParticle_Tools.cc
 //?	auto globvertexmap	= findNode::getClass<GlobalVertexMap>(topNode, "GlobalVertexMap");
-	auto svtxvertexmap	= findNode::getClass<SvtxVertexMap>(topNode, fVertexMapName);	// "SvtxVertexMap" unless setVertexMapName()
+	auto svtxvertexmap	= findNode::getClass<SvtxVertexMap>(topNode, "SvtxVertexMap");
 	auto siliconSeedMap	= findNode::getClass<TrackSeedContainer>(topNode, "SiliconTrackSeedContainer");	// v5 seed-id lookup
 	auto tpcSeedMap		= findNode::getClass<TrackSeedContainer>(topNode, "TpcTrackSeedContainer");
 	auto tpcGeom		= findNode::getClass<PHG4TpcGeomContainer>(topNode, "TPCGEOMCONTAINER");
@@ -732,7 +995,7 @@ int Collect::process_event(PHCompositeNode *topNode){
 	NfoundAL = GetKFP( topNode, ALambda_PDGID, "KFPrecoAL_KFParticle_Container", "KFPrecoAL_SvtxTrackMap" );
 	//
 	sumNfoundKS+=NfoundKS;  sumNfoundLA+=NfoundLA;  sumNfoundAL+=NfoundAL;
-	if (ievtSeen%25==0) std::cout << "processing event " << fEvtSeq << " (" << ievtSeen << ") from run " << fRunNum
+	if (ievtSeen%10==0) std::cout << "processing event " << fEvtSeq << " (" << ievtSeen << ") from run " << fRunNum
 					<< ".  SUM Nk,l,a: " << sumNfoundKS << " " << sumNfoundLA << " " << sumNfoundAL << std::endl;
 	bool v0found	= false;
 	if (NfoundKS||NfoundLA||NfoundAL) v0found = true;
@@ -949,6 +1212,44 @@ int Collect::process_event(PHCompositeNode *topNode){
 	//
 	if (DEBUG) cout<<"Eemc="<<TOTE_em<<"\t Eih="<<TOTE_ih<<"\t Eoh="<<TOTE_oh<<"\t Eepd="<<TOTE_epd<<endl;
 
+	//---- event-level centrality / minimum bias / MBD / ZDC (setAddEventInfo) - these describe
+	//     the triggered collision, i.e. rows at crossing 0 (other rows get cent = -1, see below)
+	int   evCent	= -9999;
+	float evCentile	= std::numeric_limits<float>::quiet_NaN();
+	float evMbdq	= std::numeric_limits<float>::quiet_NaN();
+	int   evIsMB	= -1;
+	int   evBunch	= -9;	// -9: no MinimumBiasInfo node (MinimumBiasInfo::BUNCH NONE is -1)
+	float evZdcS	= std::numeric_limits<float>::quiet_NaN();
+	float evZdcN	= std::numeric_limits<float>::quiet_NaN();
+	float evMbdz	= std::numeric_limits<float>::quiet_NaN();
+	if (fAddEventInfo){
+		CentralityInfo  *centInfo = findNode::getClass<CentralityInfo>(topNode, "CentralityInfo");
+		MinimumBiasInfo *mbInfo   = findNode::getClass<MinimumBiasInfo>(topNode, "MinimumBiasInfo");
+		Zdcinfo         *zdcInfo  = findNode::getClass<Zdcinfo>(topNode, "Zdcinfo");
+		MbdOut          *mbdOut   = findNode::getClass<MbdOut>(topNode, "MbdOut");
+		if (centInfo){
+			evMbdq	= centInfo->get_quantity(CentralityInfo::PROP::mbd_NS);
+			if (centInfo->has_centrality_bin(CentralityInfo::PROP::mbd_NS)){
+				evCent		= centInfo->get_centrality_bin(CentralityInfo::PROP::mbd_NS);
+				evCentile	= centInfo->get_centile(CentralityInfo::PROP::mbd_NS);
+			} else {
+				evCent		= -999;
+			}
+		}
+		if (mbInfo){
+			evIsMB	= mbInfo->isAuAuMinimumBias() ? 1 : 0;
+			evBunch	= mbInfo->getBunchClass();
+		}
+		if (zdcInfo){
+			evZdcS	= zdcInfo->get_zdc_energy(0);
+			evZdcN	= zdcInfo->get_zdc_energy(1);
+		}
+		if (mbdOut){
+			evMbdz	= mbdOut->get_zvtx();
+		}
+		if (DEBUG) cout<<"EventInfo: cent="<<evCent<<" mbdq="<<evMbdq<<" isMB="<<evIsMB<<" bunch="<<evBunch
+						<<" zdcS="<<evZdcS<<" zdcN="<<evZdcN<<" mbdz="<<evMbdz<<endl;
+	}
 	//
 	std::vector<int> Xings;
 	Xings.clear();				// is this needed?????
@@ -1045,13 +1346,26 @@ int Collect::process_event(PHCompositeNode *topNode){
 			} else {
 				fTTotE_em=fTTotE_ih=fTTotE_oh=fTTotE_ioh=fTTotE_epd=-1.0;
 			}
+			if (fAddEventInfo){	// the MBD / ZDC / centrality describe the triggered crossing only
+				const bool xing0	= (m_vertex_crossing == 0);
+				fTcent		= xing0 ? evCent : -1;
+				fTcentile	= xing0 ? evCentile : std::numeric_limits<float>::quiet_NaN();
+				fTmbdq		= xing0 ? evMbdq    : std::numeric_limits<float>::quiet_NaN();
+				fTisMB		= xing0 ? (Char_t)evIsMB : (Char_t)-1;
+				fTbunch		= xing0 ? (Char_t)evBunch : (Char_t)-9;
+				fTzdcS		= xing0 ? evZdcS : std::numeric_limits<float>::quiet_NaN();
+				fTzdcN		= xing0 ? evZdcN : std::numeric_limits<float>::quiet_NaN();
+				fTmbdz		= xing0 ? evMbdz : std::numeric_limits<float>::quiet_NaN();
+			}
 //?			fTvtxzGlob	= Crossing2GlobVtxZ[m_vertex_crossing];
 			//
 			fNTracks	= 0;
 			fTnv0		= 0;
+			// every track of this vertex is in SvtxTrackMap: make the arrays at least that large
+			if (trackmap) GrowTrackArrays(static_cast<int>(trackmap->size())+2);
 			std::vector<std::vector<DiagTempClusterInfo20260920>> diagClustersByTrack20260920;	// DIAGTEMP-20260920
 			std::map<TrkrDefs::cluskey,std::vector<int>> diagKeyOwners20260920;					// DIAGTEMP-20260920
-			for (int it=0;it<MAXNTRACKS;it++){	//---- before track loop, zero arrays for towers near tracks...
+			for (int it=0;it<fCapTracks;it++){	//---- before track loop, zero arrays for towers near tracks...
 				//for (int idphi=-3;idphi<=3;idphi++){
 				//	for (int ideta=-3;ideta<=3;ideta++){
 				//		fTegridEM[it][3+ideta][3+idphi]	= 0.;
@@ -1259,7 +1573,7 @@ int Collect::process_event(PHCompositeNode *topNode){
 							tpcarclen_local[tpcidx] = (Char_t)arclenCount;
 							tpcz_local[tpcidx]      = (Short_t)zCount;
 						}
-							{	// DIAGTEMP-20260920: same normalized-adc formula as calc_dedx(), just tagged with layer+key
+							if (fDiagMergedTracks){	// DIAGTEMP-20260920: same normalized-adc formula as calc_dedx(), just tagged with layer+key
 								PHG4TpcGeom* diagGeo20260920 = tpcGeom->GetLayerCellGeom(cluslayer);
 								if (diagGeo20260920){
 									float diagAdc20260920	= cluster->getAdc();
@@ -1283,8 +1597,11 @@ int Collect::process_event(PHCompositeNode *topNode){
 				//if (DEBUG) cout<<"TrackLoop: done doing dedx..."<<endl;
 				//
 				if (DEBUG2) cout<<"TrackLoop: count silicon hits..."<<endl;
-				TrackSeed* silseed = track->get_silicon_seed();
-				if (!silseed) silseed = findSeedById(siliconSeedMap, track->get_silicon_seed_id());	// v5
+				TrackSeed* silseed = nullptr;
+				if (!fTpcOnlyTracks){	// TPC-only tracks: the matched silicon seed is not part of the fit (setTpcOnlyTracks)
+					silseed = track->get_silicon_seed();
+					if (!silseed) silseed = findSeedById(siliconSeedMap, track->get_silicon_seed_id());	// v5
+				}
 				if (silseed){
 					for (auto it = silseed->begin_cluster_keys(); it != silseed->end_cluster_keys(); ++it){
 						auto ckey = *it;
@@ -1716,11 +2033,8 @@ int Collect::process_event(PHCompositeNode *topNode){
 				//
 				if (KEEPTRK){
 					//
-					if (fNTracks>=MAXNTRACKS-1){
-						std::cout<<"Collect::process_event -- Arrays for tree are full!  Increase MAXNTRACKS."<<std::endl;
-						//exit(0);
-					}
-					if (fNTracks<MAXNTRACKS-1){
+					if (fNTracks>=fCapTracks-1) GrowTrackArrays(fCapTracks+1);	// safety only: never needed (sized from SvtxTrackMap)
+					if (fNTracks<fCapTracks-1){
 						fTpid[fNTracks]			= thispid;
 						fTindv0[fNTracks]		= thisindv0;
 						fTprimary[fNTracks]		= vertexFlag;
@@ -1742,6 +2056,14 @@ int Collect::process_event(PHCompositeNode *topNode){
 						fTnhitsint[fNTracks]	= nintt;
 						fTdcaxy[fNTracks]		= dca3d_xy;
 						fTdcaz[fNTracks]		= dca3d_z;
+						if (fStoreTrackState){
+							fTx[fNTracks]		= track->get_x();
+							fTy[fNTracks]		= track->get_y();
+							fTz[fNTracks]		= track->get_z();
+							fTpxF[fNTracks]		= track->get_px();
+							fTpyF[fNTracks]		= track->get_py();
+							fTpzF[fNTracks]		= track->get_pz();
+						}
 						fTdedx70n[fNTracks]		= (int)dedx70n;
 						fTdedx70s[fNTracks]		= dedx70s;
 						fTdedxKFP[fNTracks]		= dedxKFP;
@@ -1768,9 +2090,11 @@ int Collect::process_event(PHCompositeNode *topNode){
 									<<std::endl;
 						}
 						// DIAGTEMP-20260920: commit this track's cluster list under its fNTracks index
-						diagClustersByTrack20260920.push_back(thisTrackClusters20260920);
-						for (const auto &ci20260920 : thisTrackClusters20260920){
-							diagKeyOwners20260920[ci20260920.key].push_back(fNTracks);
+						if (fDiagMergedTracks){
+							diagClustersByTrack20260920.push_back(thisTrackClusters20260920);
+							for (const auto &ci20260920 : thisTrackClusters20260920){
+								diagKeyOwners20260920[ci20260920.key].push_back(fNTracks);
+							}
 						}
 						++fNTracks;
 						//
@@ -1782,7 +2106,7 @@ int Collect::process_event(PHCompositeNode *topNode){
 			}	// end loop over tracks...
 			//
 			if (fNTracks>0) FlagSplitTracks();
-			if (fNTracks>0) DiagMergedTracksExplore20260920(fNTracks, fTlayermask, diagClustersByTrack20260920, diagKeyOwners20260920);	// DIAGTEMP-20260920
+			if (fNTracks>0 && fDiagMergedTracks) DiagMergedTracksExplore20260920(fNTracks, fTlayermask, diagClustersByTrack20260920, diagKeyOwners20260920);	// DIAGTEMP-20260920
 			//
 			if (fNTracks){
 				++nverticeskept;
@@ -2376,4 +2700,3 @@ int Collect::Reset(PHCompositeNode *topNode){
 void Collect::Print(const std::string &what) const{
 	std::cout << "Collect::Print -- Printing info for " << what << std::endl;
 }
-

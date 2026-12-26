@@ -90,7 +90,7 @@
 #include <TDatabasePDG.h>
 
 #include <kfparticle_sphenix/KFParticle_Container.h>
-#include <kfparticle_sphenix/KFParticle_Tools.h>
+#include <KFParticle.h>
 #include "KFPTrack.h"
 //KFParticle_Tools kf_tools;
 //#include <KFParticle.h>
@@ -2336,8 +2336,13 @@ void Collect::calc3DDCA(SvtxTrack* track, SvtxVertexMap* vertexmap, unsigned int
   rot(2,1) = 0;
   rot(2,2) = 1;
   rot_T = rot.transpose();
-  Acts::Vector3 pos_R = rot * pos;
-  Acts::ActsMatrix<3,3> rotCov = rot * posCov * rot_T;
+  // 2026-12-14 fix: rotate INTO the track frame with rot_T (the transpose), not rot.
+  // With rot, dca3d_xy came out as x*sin(phi) + y*cos(phi) instead of the transverse DCA
+  // x*sin(phi) - y*cos(phi): for a track at its PCA the stored value was -DCA*cos(2*phi),
+  // zero at phi = 45, 135, ... deg and correct only at 0 and 90 deg (same for its error).
+  // dca3d_z was unaffected.
+  Acts::Vector3 pos_R = rot_T * pos;
+  Acts::ActsMatrix<3,3> rotCov = rot_T * posCov * rot;
   dca3d_xy= pos_R(0);
   dca3d_z = pos_R(2);
   dca3d_xy_error = sqrt(rotCov(0,0));
